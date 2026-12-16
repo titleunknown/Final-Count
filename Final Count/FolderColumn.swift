@@ -20,9 +20,77 @@ class FolderStore: ObservableObject {
         didSet { columns.forEach { $0.scanSettings = scanSettings } }
     }
 
-    func setInitial(count: Int) {
+    private static let savedColumnsKey = "savedColumns"
+    private let defaults: UserDefaults
+    private var driveWatchers: Set<AnyCancellable> = []
+    private var driveCheck: Task<Void, Never>?
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification,
+                     NSWorkspace.didRenameVolumeNotification] {
+            center.publisher(for: name)
+                .sink { [weak self] note in
+                    // An ejected volume can still be listed when this arrives,
+                    // so drop the one the notification names.
+                    let url = note.name == NSWorkspace.didUnmountNotification
+                        ? note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL : nil
+                    let ejected = url?.path
+                    Task { @MainActor in self?.checkDrives(ignoring: ejected) }
+                }
+                .store(in: &driveWatchers)
+        }
+        // A safety net for anything missed while the app was in the background.
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in Task { @MainActor in self?.checkDrives() } }
+            .store(in: &driveWatchers)
+    }
+
+    /// Brings back the folders from last time, padded with empty columns. A folder
+    /// whose drive isn't connected returns as an offline column.
+    func restore(minimumCount: Int) {
         guard columns.isEmpty else { return }
-        for _ in 0..<count { add(FolderColumn()) }
+        let saved = defaults.data(forKey: Self.savedColumnsKey)
+            .flatMap { try? JSONDecoder().decode([SavedLocation].self, from: $0) } ?? []
+        for location in saved {
+            let col = FolderColumn()
+            add(col)
+            col.restore(location)
+        }
+        while columns.count < minimumCount { add(FolderColumn()) }
+        save()
+    }
+
+    private func save() {
+        let locations = columns.compactMap(\.location)
+        defaults.set(try? JSONEncoder().encode(locations), forKey: Self.savedColumnsKey)
+    }
+
+    /// Lists the drives off the main thread, since a network share that stopped
+    /// responding can stall that. Checks run one at a time, so an older list
+    /// never overrides a newer one.
+    private func checkDrives(ignoring ejected: String? = nil) {
+        let previous = driveCheck
+        driveCheck = Task {
+            await previous?.value
+            let volumes = await Task.detached(priority: .userInitiated) { MountedVolume.all() }.value
+            drivesChanged(volumes.filter { $0.path != ejected })
+        }
+    }
+
+    /// A volume was mounted, ejected or renamed. Only columns it affects are
+    /// re-scanned, so plugging in one drive doesn't restart the others.
+    func drivesChanged(_ volumes: [MountedVolume]) {
+        for col in columns {
+            guard let location = col.location, volumeRoot(of: location.path) != nil else { continue }
+            switch location.availability(in: volumes) {
+            case .available(let path):
+                if col.isOffline || col.loadError != nil || path != location.path { col.rescan() }
+            case .offline(let otherDrive):
+                if !col.isOffline { col.markOffline(otherDriveWithSameName: otherDrive) }
+            }
+        }
     }
 
     func add(_ col: FolderColumn) {
@@ -30,13 +98,120 @@ class FolderStore: ObservableObject {
         cancellables[col.id] = col.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
+        col.onLocationChange = { [weak self] in self?.save() }
         columns.append(col)
+        save()
     }
 
     func remove(id: UUID) {
         cancellables[id] = nil
+        columns.first { $0.id == id }?.releaseAccess()
         columns.removeAll { $0.id == id }
+        save()
     }
+
+    /// Starts fresh: forgets every folder and goes back to empty columns.
+    func clearAll(leaving count: Int) {
+        columns.forEach { $0.releaseAccess() }
+        cancellables.removeAll()
+        columns = []
+        for _ in 0..<count { add(FolderColumn()) }
+        save()
+    }
+}
+
+// MARK: - Drives
+
+/// A mounted volume, as far as finding a saved folder again is concerned.
+struct MountedVolume: Equatable, Sendable {
+    let path: String
+    let uuid: String?
+
+    static func all() -> [MountedVolume] {
+        let urls = FileManager.default.mountedVolumeURLs(
+            includingResourceValuesForKeys: [.volumeUUIDStringKey], options: []) ?? []
+        return urls.map {
+            MountedVolume(path: $0.path,
+                          uuid: (try? $0.resourceValues(forKeys: [.volumeUUIDStringKey]))?.volumeUUIDString)
+        }
+    }
+}
+
+/// The mount point of the external or network volume a path is on
+/// ("/Volumes/Backup"); nil for the startup disk, which can't be ejected.
+func volumeRoot(of path: String) -> String? {
+    let parts = path.split(separator: "/")
+    guard parts.count >= 2, parts[0] == "Volumes" else { return nil }
+    return "/Volumes/" + parts[1]
+}
+
+/// A column's folder, remembered so it can be found again after its drive is
+/// reconnected or the app relaunches.
+struct SavedLocation: Codable, Equatable, Sendable {
+    var path: String
+    /// Tells the drive apart from another one that has the same name.
+    var volumeUUID: String?
+    /// Security-scoped bookmark: what lets the sandbox reopen the folder later.
+    var bookmark: Data?
+    /// Remembered so the icon is still right while the drive is disconnected.
+    var kind: LocationKind?
+
+    enum Availability: Equatable, Sendable {
+        /// The drive is connected. The path differs from the saved one if the
+        /// drive mounted under another name.
+        case available(path: String)
+        case offline(otherDriveWithSameName: Bool)
+    }
+
+    var driveName: String? {
+        volumeRoot(of: path).map { URL(fileURLWithPath: $0).lastPathComponent }
+    }
+
+    func availability(in volumes: [MountedVolume]) -> Availability {
+        guard let root = volumeRoot(of: path) else { return .available(path: path) }
+        let atRoot = volumes.first { $0.path == root }
+        guard let volumeUUID else {
+            return atRoot == nil ? .offline(otherDriveWithSameName: false) : .available(path: path)
+        }
+        // The saved mount point first, so cloned drives sharing a UUID don't swap.
+        if let atRoot, atRoot.uuid == nil || atRoot.uuid == volumeUUID { return .available(path: path) }
+        if let moved = volumes.first(where: { $0.uuid == volumeUUID }) {
+            return .available(path: moved.path + path.dropFirst(root.count))
+        }
+        return .offline(otherDriveWithSameName: atRoot != nil)
+    }
+
+    static func capture(_ url: URL) -> SavedLocation {
+        let values = try? url.resourceValues(forKeys: LocationKind.resourceKeys.union([.volumeUUIDStringKey]))
+        return SavedLocation(
+            path: url.path,
+            volumeUUID: volumeRoot(of: url.path) == nil ? nil : values?.volumeUUIDString,
+            bookmark: try? url.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
+                                            includingResourceValuesForKeys: nil, relativeTo: nil),
+            kind: LocationKind(path: url.path, values: values))
+    }
+
+    /// The bookmark's URL, but only while it still leads to `target`. A bookmark
+    /// follows a folder that was moved, even into the Trash, and a column must
+    /// not silently compare that instead.
+    func scopedURL(for target: String) -> (url: URL, isStale: Bool)? {
+        guard let bookmark else { return nil }
+        var isStale = false
+        guard let url = try? URL(resolvingBookmarkData: bookmark,
+                                 options: [.withSecurityScope, .withoutMounting, .withoutUI],
+                                 relativeTo: nil, bookmarkDataIsStale: &isStale),
+              url.resolvingSymlinksInPath().path
+                == URL(fileURLWithPath: target).resolvingSymlinksInPath().path
+        else { return nil }
+        return (url, isStale)
+    }
+}
+
+/// Why a column is sitting out of the comparison.
+struct OfflineDrive: Equatable {
+    let name: String
+    /// A different drive is mounted under this one's name.
+    let otherDriveWithSameName: Bool
 }
 
 /// How a folder is scanned. Applied identically at every depth and to every
@@ -123,12 +298,35 @@ private let scanResourceKeys: [URLResourceKey] = [
 ]
 private let scanResourceKeySet = Set(scanResourceKeys)
 
+/// The kind of place a folder lives in, shown as an icon beside its name.
+enum LocationKind: String, Codable, Sendable {
+    case internalDrive, externalDrive, network
+
+    static let resourceKeys: Set<URLResourceKey> = [
+        .volumeIsLocalKey, .volumeIsInternalKey, .volumeIsEjectableKey, .volumeIsRemovableKey
+    ]
+
+    init(path: String, values: URLResourceValues?) {
+        if values?.volumeIsLocal == false {
+            self = .network
+        } else if volumeRoot(of: path) == nil {
+            self = .internalDrive
+        } else {
+            // A card in a built-in reader counts as internal but can be pulled
+            // out, so it belongs with the external drives.
+            let canLeave = values?.volumeIsEjectable == true || values?.volumeIsRemovable == true
+            self = values?.volumeIsInternal == true && !canLeave ? .internalDrive : .externalDrive
+        }
+    }
+}
+
 /// Which folder on disk a column points to, independent of the path used to
 /// reach it (aliases, symlinks, firmlinks, differing capitalization).
 struct FolderIdentity: Equatable {
     let fileID: NSObject?
     let volumeID: NSObject?
     let volumeName: String?
+    let kind: LocationKind
     let resolvedPath: String
 
     func isSameFolder(as other: FolderIdentity) -> Bool {
@@ -192,12 +390,14 @@ func isFolder(_ url: URL) -> Bool {
 }
 
 /// A column's lifecycle. `isLoading` implies a folder is chosen, so the cases
-/// are mutually exclusive: no folder yet → scanning → readable or failed.
+/// are mutually exclusive: no folder yet → scanning → readable, failed, or
+/// offline until its drive comes back.
 enum ScanPhase: Equatable {
     case empty
     case scanning
     case loaded
     case failed(String)
+    case offline(OfflineDrive)
 }
 
 @MainActor
@@ -227,46 +427,133 @@ class FolderColumn: ObservableObject, Identifiable {
     var name: String { url?.lastPathComponent ?? "" }
     var path: String { url?.path ?? "" }
 
+    /// Set while the folder's drive isn't connected. Stays set while a re-scan
+    /// checks again, so a Refresh doesn't briefly pull the column back in.
+    @Published private(set) var offline: OfflineDrive?
+    var isOffline: Bool { offline != nil }
+    private(set) var location: SavedLocation?
+    /// Known from the saved location until (or unless) the drive can be asked.
+    var volumeName: String? { identity?.volumeName ?? location?.driveName }
+    var locationKind: LocationKind? { identity?.kind ?? location?.kind }
+    var onLocationChange: (() -> Void)?
+    private(set) var accessing: URL?
+
     /// Where this column is in its life, derived from the fields above so the
     /// view and the verdict switch on one value instead of re-testing
     /// `isLoading`, `url` and `loadError` in their own order.
     var phase: ScanPhase {
         if isLoading { return .scanning }
         guard url != nil else { return .empty }
+        if let offline { return .offline(offline) }
         if let loadError { return .failed(loadError) }
         return .loaded
     }
 
+    /// Points the column at a folder the user just picked or dropped.
     func load(from pickedURL: URL) {
         // Scan the real folder behind a symlink; listing the link itself fails.
         let newURL = pickedURL.resolvingSymlinksInPath()
         if newURL != url { identity = nil }
         url = newURL
+        offline = nil
+        location = SavedLocation.capture(newURL)
+        onLocationChange?()
+        scan()
+    }
+
+    /// Points the column at a folder remembered from an earlier launch.
+    func restore(_ saved: SavedLocation) {
+        location = saved
+        url = URL(fileURLWithPath: saved.path, isDirectory: true)
+        scan()
+    }
+
+    /// Scans the same folder again, first checking that its drive is connected.
+    func rescan() { scan() }
+
+    /// Takes the column out of the comparison because its drive isn't there.
+    func markOffline(otherDriveWithSameName: Bool) {
+        guard let location else { return }
+        clearResults()
+        reloadCount += 1  // discards any scan still running
+        releaseAccess()
+        identity = nil
+        offline = OfflineDrive(name: location.driveName ?? "The drive",
+                               otherDriveWithSameName: otherDriveWithSameName)
+        isLoading = false
+    }
+
+    private func clearResults() {
         subfolders = []
         totalFiles = 0
         totalBytes = 0
         loadError = nil
         readErrorCount = 0
         ignoredCount = 0
+    }
+
+    func releaseAccess() {
+        accessing?.stopAccessingSecurityScopedResource()
+        accessing = nil
+    }
+
+    private func holdAccess(to scoped: URL?) {
+        if let scoped, scoped.path == accessing?.path { return }
+        releaseAccess()
+        if let scoped, scoped.startAccessingSecurityScopedResource() { accessing = scoped }
+    }
+
+    private func scan() {
+        guard let location else { return }
+        clearResults()
         reloadCount += 1
-        isLoading = true
+        isLoading = offline == nil
         let generation = reloadCount
         let settings = scanSettings
 
         Task {
+            let found = await Task.detached(priority: .userInitiated) {
+                let availability = location.availability(in: MountedVolume.all())
+                guard case .available(let path) = availability else {
+                    return (availability, nil as (url: URL, isStale: Bool)?)
+                }
+                return (availability, location.scopedURL(for: path))
+            }.value
+            guard generation == self.reloadCount else { return }
+
+            let scoped = found.1
+            let path: String
+            switch found.0 {
+            case .offline(let otherDrive):
+                self.markOffline(otherDriveWithSameName: otherDrive)
+                return
+            case .available(let found):
+                path = found
+            }
+            self.offline = nil
+            self.isLoading = true
+            self.holdAccess(to: scoped?.url)
+            if path != self.url?.path { self.url = URL(fileURLWithPath: path, isDirectory: true) }
+            let folder = URL(fileURLWithPath: path, isDirectory: true)
+
             let id = await Task.detached(priority: .userInitiated) {
-                FolderColumn.identify(newURL)
+                FolderColumn.identify(folder)
             }.value
             guard generation == self.reloadCount else { return }
             self.identity = id
 
             let result = await Task.detached(priority: .userInitiated) {
-                FolderColumn.analyzeDirectory(url: newURL, settings: settings)
+                FolderColumn.analyzeDirectory(url: folder, settings: settings)
             }.value
             // A newer load (a different folder, or Refresh) started while this
             // scan ran. Its results win; applying these would show one folder's
             // path with another folder's numbers.
             guard generation == self.reloadCount else { return }
+            if result.error != nil,
+               case .offline(let otherDrive) = location.availability(in: MountedVolume.all()) {
+                self.markOffline(otherDriveWithSameName: otherDrive)
+                return
+            }
             self.subfolders = result.subfolders
             self.totalFiles = result.totalFiles
             self.totalBytes = result.totalBytes
@@ -274,6 +561,16 @@ class FolderColumn: ObservableObject, Identifiable {
             self.ignoredCount = result.ignored
             self.loadError = result.error
             self.isLoading = false
+
+            // Keep the saved location usable: the drive may have mounted under
+            // another name, or macOS may ask for a fresh bookmark.
+            if result.error == nil,
+               location.bookmark == nil || scoped?.isStale == true || path != location.path {
+                var updated = SavedLocation.capture(folder)
+                updated.bookmark = updated.bookmark ?? location.bookmark
+                self.location = updated
+                self.onLocationChange?()
+            }
         }
     }
 
@@ -290,13 +587,14 @@ class FolderColumn: ObservableObject, Identifiable {
     nonisolated static func identify(_ url: URL) -> FolderIdentity {
         var url = url
         url.removeAllCachedResourceValues()
-        let values = try? url.resourceValues(forKeys: [
+        let values = try? url.resourceValues(forKeys: LocationKind.resourceKeys.union([
             .fileResourceIdentifierKey, .volumeIdentifierKey, .volumeLocalizedNameKey
-        ])
+        ]))
         return FolderIdentity(
             fileID: values?.fileResourceIdentifier as? NSObject,
             volumeID: values?.volumeIdentifier as? NSObject,
             volumeName: values?.volumeLocalizedName,
+            kind: LocationKind(path: url.path, values: values),
             resolvedPath: url.standardizedFileURL.resolvingSymlinksInPath().path
         )
     }
@@ -605,8 +903,18 @@ enum ComparisonState: Equatable {
     case notReady(String)
     /// Two or more columns point at the same folder, so they can't verify each other.
     case sameFolder([[Int]])
-    case identical
-    case differences(Int)
+    /// Drives are disconnected and fewer than two folders are left to compare.
+    case tooFewConnected(offline: [Int])
+    /// `offline` lists the columns that were not checked; the verdict covers
+    /// only the others.
+    case identical(offline: [Int])
+    case differences(Int, offline: [Int])
+}
+
+/// The columns that take part in a comparison. One whose drive is disconnected
+/// sits out: it can neither confirm nor contradict anything.
+@MainActor func connectedColumns(_ columns: [FolderColumn]) -> [FolderColumn] {
+    columns.filter { !$0.isOffline }
 }
 
 /// Whether per-row match/missing flags may be shown yet. Comparing against a
@@ -624,14 +932,17 @@ enum ComparisonState: Equatable {
     if let i = columns.firstIndex(where: { $0.phase == .empty }) {
         return .notReady("No folder has been chosen for column \(i + 1).")
     }
-    if columns.contains(where: { $0.phase == .scanning }) { return .notReady("Folders are still being scanned.") }
+    let connected = connectedColumns(columns)
+    if connected.contains(where: { $0.phase == .scanning }) { return .notReady("Folders are still being scanned.") }
     if let i = columns.firstIndex(where: { if case .failed = $0.phase { return true } else { return false } }) {
         return .notReady("Column \(i + 1) couldn't be read.")
     }
-    let mismatchCount = allSubfolderNames(in: columns)
-        .filter { statusFor(name: $0, in: columns) != .match }
+    let offline = columns.indices.filter { columns[$0].isOffline }
+    if connected.count < 2 { return .tooFewConnected(offline: offline) }
+    let mismatchCount = allSubfolderNames(in: connected)
+        .filter { statusFor(name: $0, in: connected) != .match }
         .count
-    return mismatchCount == 0 ? .identical : .differences(mismatchCount)
+    return mismatchCount == 0 ? .identical(offline: offline) : .differences(mismatchCount, offline: offline)
 }
 
 /// One difference located as deep as it goes, for the report.
@@ -702,6 +1013,7 @@ struct ReportInput {
         let loadError: String?
         let identity: FolderIdentity?
         let ignoredCount: Int
+        let offline: Bool
     }
     let columns: [Column]
     let state: ComparisonState
@@ -712,7 +1024,8 @@ struct ReportInput {
         self.columns = columns.map {
             Column(name: $0.name, url: $0.url, subfolders: $0.subfolders, totalFiles: $0.totalFiles,
                    totalBytes: $0.totalBytes, readErrorCount: $0.readErrorCount,
-                   loadError: $0.loadError, identity: $0.identity, ignoredCount: $0.ignoredCount)
+                   loadError: $0.loadError, identity: $0.identity, ignoredCount: $0.ignoredCount,
+                   offline: $0.isOffline)
         }
         self.state = comparisonState(for: columns)
         self.settings = settings
@@ -738,6 +1051,10 @@ func buildReport(_ input: ReportInput) -> String {
         lines.append("▸ Column \(i + 1): \(col.url == nil ? "(no folder)" : col.name)")
         guard let url = col.url else { continue }
         lines.append("  \(url.path)" + (col.identity?.volumeName.map { "  [\($0)]" } ?? ""))
+        if col.offline {
+            lines.append("  – NOT CHECKED: this drive isn't connected.")
+            continue
+        }
         if let error = col.loadError {
             lines.append("  ✗ \(error)")
             continue
@@ -761,6 +1078,11 @@ func buildReport(_ input: ReportInput) -> String {
     lines.append("")
     lines.append(String(repeating: "─", count: 80))
 
+    func appendNotChecked(_ offline: [Int]) {
+        guard !offline.isEmpty else { return }
+        lines.append("  NOT CHECKED: \(columnList(offline)) (drive not connected).")
+    }
+
     switch input.state {
     case .notReady(let reason):
         lines.append("– Not compared: \(reason)")
@@ -770,13 +1092,19 @@ func buildReport(_ input: ReportInput) -> String {
             lines.append("  • \(columnList(g).uppercasingFirst) are the same folder on disk.")
         }
         lines.append("  A folder can't verify itself. Choose the other copy (e.g. the backup drive) and export again.")
-    case .identical:
-        lines.append(input.settings.hasIgnoreRules
-                     ? "✓ All folders are identical, apart from the ignored names listed above."
-                     : "✓ All folders are identical.")
-    case .differences:
+    case .tooFewConnected(let offline):
+        lines.append("– Not compared: fewer than two folders are on connected drives.")
+        appendNotChecked(offline)
+    case .identical(let offline):
+        let verdict = offline.isEmpty
+            ? "✓ All folders are identical"
+            : "◐ PARTLY VERIFIED — the \(columns.count - offline.count) connected folders are identical"
+        lines.append(verdict + (input.settings.hasIgnoreRules ? ", apart from the ignored names listed above." : "."))
+        appendNotChecked(offline)
+    case .differences(_, let offline):
+        let connected = columns.filter { !$0.offline }
         var diffs: [FolderDifference] = []
-        findDifferences(roots: columns.compactMap(\.url), children: columns.map(\.subfolders),
+        findDifferences(roots: connected.compactMap(\.url), children: connected.map(\.subfolders),
                         relPath: "", settings: input.settings, into: &diffs)
         lines.append("✗ Differences found (\(diffs.count)):")
         for d in diffs {
@@ -786,6 +1114,8 @@ func buildReport(_ input: ReportInput) -> String {
                 lines.append(detailLine.isEmpty ? "" : "      " + detailLine)
             }
         }
+        if !offline.isEmpty { lines.append("") }
+        appendNotChecked(offline)
     }
 
     let volumeGroups = sameVolumeGroups(columns.map(\.identity))

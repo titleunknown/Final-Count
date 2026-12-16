@@ -25,10 +25,12 @@ struct Final_CountApp: App {
 /// What the menu bar can do to the frontmost window, published by ContentView.
 struct WindowActions {
     var addFolder: () -> Void
+    var clearAll: () -> Void
     var refresh: () -> Void
     var exportReport: () -> Void
     var canRefresh: Bool
     var canExport: Bool
+    var canClear: Bool
     var showOnlyDifferences: Binding<Bool>
     var showFileTypeCounts: Binding<Bool>
     var includeHiddenFiles: Binding<Bool>
@@ -53,6 +55,9 @@ struct FinalCountCommands: Commands {
             Button("Add Folder…") { actions?.addFolder() }
                 .keyboardShortcut("o")
                 .disabled(actions == nil)
+            Button("Clear All Folders…") { actions?.clearAll() }
+                .keyboardShortcut("k", modifiers: [.command, .shift])
+                .disabled(!(actions?.canClear ?? false))
         }
         CommandGroup(replacing: .importExport) {
             Button("Export Report…") { actions?.exportReport() }

@@ -28,6 +28,7 @@ struct ContentView: View {
     @AppStorage("ignorePresetIDs") private var ignorePresetIDs = ""
     @AppStorage("ignoreCustomNames") private var ignoreCustomNames = ""
     @State private var showIgnorePopover = false
+    @State private var confirmClear = false
     // Expansion and scanned children live here, not in each ColumnView, so every
     // column expands in lockstep and a nested folder can be compared across
     // columns the same way top-level rows are. Keyed by path relative to the
@@ -41,6 +42,15 @@ struct ContentView: View {
     private let addButtonWidth: CGFloat = 120
     // Hard minimum a column can be dragged to
     private let minColWidth: CGFloat = 300
+    private let startingColumns = 2
+    // Below this, the number columns leave too little room for folder names
+    private let stackedRowsBelow: CGFloat = 380
+
+    /// Names go on their own line above the numbers when space is tight. Decided
+    /// for all columns together, so the same folder's rows stay level across them.
+    private var stackedRows: Bool {
+        columns.contains { columnWidth(for: $0) < stackedRowsBelow }
+    }
 
     /// Width for a column that the user hasn't explicitly resized — splits available space equally.
     private func defaultColWidth() -> CGFloat {
@@ -63,7 +73,7 @@ struct ContentView: View {
     private var ignoreNote: String? {
         let settings = scanSettings
         guard settings.hasIgnoreRules, !columns.contains(where: \.isLoading) else { return nil }
-        let counts = columns.filter { $0.url != nil && $0.loadError == nil }.map(\.ignoredCount)
+        let counts = columns.filter { $0.phase == .loaded }.map(\.ignoredCount)
         let rules = "Ignoring \(settings.ignoreNames.count) name\(settings.ignoreNames.count == 1 ? "" : "s")"
         guard let first = counts.first else { return rules }
         if counts.allSatisfy({ $0 == first }) {
@@ -93,6 +103,11 @@ struct ContentView: View {
         return "\(columnList(g).uppercasingFirst) are on the same drive\(volume), so that copy won't protect against the drive failing."
     }
 
+    /// "Column 3 wasn't checked" wording for drives that are disconnected.
+    private func notChecked(_ offline: [Int]) -> String {
+        "Not checked: \(columnList(offline)) (drive not connected)."
+    }
+
     private var canExport: Bool {
         !isExporting && columns.contains { $0.url != nil } && !columns.contains { $0.isLoading }
     }
@@ -110,22 +125,36 @@ struct ContentView: View {
                 subtitle: "\(columnList(groups[0]).uppercasingFirst) are the same folder on disk, so they can't verify each other. Choose the other copy instead."
             )
             .transition(.move(edge: .bottom).combined(with: .opacity))
-        case .identical:
+        case .tooFewConnected(let offline):
             StatusBanner(
-                icon: "checkmark.seal.fill",
-                tint: .green,
-                title: "All folders are identical",
-                subtitle: "Every subfolder matches on file names, file count, and size.",
+                icon: "externaldrive.badge.xmark",
+                tint: .orange,
+                title: "Not enough drives connected to compare",
+                subtitle: notChecked(offline)
+            )
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        case .identical(let offline):
+            // Green is reserved for "every column was checked".
+            StatusBanner(
+                icon: offline.isEmpty ? "checkmark.seal.fill" : "externaldrive.badge.xmark",
+                tint: offline.isEmpty ? .green : .orange,
+                title: offline.isEmpty
+                    ? "All folders are identical"
+                    : "\(columns.count - offline.count) connected folders match · \(offline.count) not checked",
+                subtitle: offline.isEmpty
+                    ? "Every subfolder matches on file names, file count, and size."
+                    : notChecked(offline),
                 note: sameVolumeNote,
                 ignoreNote: ignoreNote
             )
             .transition(.move(edge: .bottom).combined(with: .opacity))
-        case .differences(let n):
+        case .differences(let n, let offline):
             StatusBanner(
                 icon: "exclamationmark.triangle.fill",
                 tint: .red,
                 title: "\(n) difference\(n == 1 ? "" : "s") found",
-                subtitle: "Highlighted subfolders differ or are missing.",
+                subtitle: "Highlighted subfolders differ or are missing."
+                    + (offline.isEmpty ? "" : " " + notChecked(offline)),
                 ignoreNote: ignoreNote
             )
             .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -139,8 +168,9 @@ struct ContentView: View {
                     ForEach(columns) { col in
                         ColumnView(
                             column: col,
-                            allColumns: columns,
+                            allColumns: connectedColumns(columns),
                             width: columnWidth(for: col),
+                            stackedRows: stackedRows,
                             showFileTypeCounts: showFileTypeCounts,
                             showOnlyDifferences: showOnlyDifferences,
                             duplicatePartners: duplicatePartners(of: col),
@@ -182,6 +212,11 @@ struct ContentView: View {
                 }
                 .buttonStyle(.bordered)
                 .help("Re-scan all folders")
+
+                Button("Clear All", action: clearAll)
+                    .buttonStyle(.bordered)
+                    .disabled(!canClear)
+                    .help("Remove every folder from the window and start fresh (⇧⌘K)")
 
                 Toggle("Only Differences", isOn: $showOnlyDifferences)
                     .toggleStyle(.checkbox)
@@ -245,7 +280,8 @@ struct ContentView: View {
         // plus the fixed chrome below them (status banner + toolbar) so nothing is
         // clipped at the smallest size. Each column's subfolder list scrolls, so the
         // window can shrink well below the height needed to show every row.
-        .frame(minWidth: 920, minHeight: 420)
+        // minWidth fits the toolbar at its longest (ignore count, update notice).
+        .frame(minWidth: 970, minHeight: 420)
         .animation(.easeInOut(duration: 0.2), value: overallStatus)
         // Pointing a column at a different folder invalidates the whole tree.
         .onChange(of: columns.map { $0.url?.path ?? "-" }.joined(separator: "|")) { _, _ in
@@ -262,6 +298,12 @@ struct ContentView: View {
             refreshAll()
         }
         .sheet(isPresented: $showAbout) { AboutView(updater: updater) }
+        .confirmationDialog("Clear all folders and start fresh?", isPresented: $confirmClear) {
+            Button("Clear All", action: startFresh)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This only empties the columns. Nothing on your drives is changed, and your Ignore and Hidden Files settings stay as they are.")
+        }
         .alert("Couldn't Save Report", isPresented: Binding(
             get: { exportError != nil },
             set: { if !$0 { exportError = nil } }
@@ -272,10 +314,12 @@ struct ContentView: View {
         }
         .focusedSceneValue(\.windowActions, WindowActions(
             addFolder: addColumn,
+            clearAll: clearAll,
             refresh: refreshAll,
             exportReport: exportReport,
             canRefresh: columns.contains { $0.url != nil },
             canExport: canExport,
+            canClear: canClear,
             showOnlyDifferences: $showOnlyDifferences,
             showFileTypeCounts: $showFileTypeCounts,
             includeHiddenFiles: $includeHiddenFiles
@@ -283,7 +327,7 @@ struct ContentView: View {
         .task {
             updater.checkQuietly(currentVersion: AboutView.appVersion)
             store.scanSettings = scanSettings
-            store.setInitial(count: 2)
+            store.restore(minimumCount: startingColumns)
         }
         .overlay(alignment: .bottom) {
             if showExportSuccess {
@@ -303,9 +347,7 @@ struct ContentView: View {
     }
 
     @MainActor private func refreshAll() {
-        for col in columns {
-            if let url = col.url { col.load(from: url) }
-        }
+        for col in columns { col.rescan() }
     }
 
     @MainActor private func addColumn() {
@@ -322,10 +364,28 @@ struct ContentView: View {
     @MainActor private func addColumn(url: URL) {
         guard isFolder(url) else { NSSound.beep(); return }
         let col = FolderColumn()
-        col.load(from: url)
-        // New column starts at the current default (no explicit entry),
-        // so it shares space equally with the others until dragged.
+        // New column starts at the current default (no explicit entry), so it
+        // shares space equally with the others until dragged. Added before
+        // loading, so its first scan already uses the current scan settings.
         store.add(col)
+        col.load(from: url)
+    }
+
+    private var canClear: Bool {
+        columns.count != startingColumns || columns.contains { $0.url != nil }
+    }
+
+    /// Asks first when folders would be forgotten; just resets empty columns.
+    @MainActor private func clearAll() {
+        guard canClear else { return }
+        if columns.contains(where: { $0.url != nil }) { confirmClear = true } else { startFresh() }
+    }
+
+    @MainActor private func startFresh() {
+        columnWidths.removeAll()
+        expandedRelPaths.removeAll()
+        childCache.removeAll()
+        store.clearAll(leaving: startingColumns)
     }
 
     private func remove(_ col: FolderColumn) {
@@ -345,9 +405,13 @@ struct ContentView: View {
         // branches, which can take a while on a big drive.
         let input = ReportInput(columns: columns, settings: scanSettings,
                                 appVersion: AboutView.appVersion)
+        // The report keeps reading these folders, so hold access to them even if
+        // their columns are cleared or changed before it finishes.
+        let held = columns.compactMap(\.accessing).filter { $0.startAccessingSecurityScopedResource() }
         isExporting = true
         Task {
             let text = await Task.detached(priority: .userInitiated) { buildReport(input) }.value
+            held.forEach { $0.stopAccessingSecurityScopedResource() }
             isExporting = false
             do {
                 try text.write(to: url, atomically: true, encoding: .utf8)
@@ -533,8 +597,10 @@ struct ResizeDivider: View {
 
 struct ColumnView: View {
     @ObservedObject var column: FolderColumn
+    /// The columns being compared: all of them except those on disconnected drives.
     let allColumns: [FolderColumn]
     let width: CGFloat
+    let stackedRows: Bool
     let showFileTypeCounts: Bool
     let showOnlyDifferences: Bool
     /// Other columns (0-based) pointing at this same folder on disk.
@@ -568,6 +634,8 @@ struct ColumnView: View {
                 dropPrompt
             case .failed(let error):
                 accessErrorPrompt(error)
+            case .offline(let drive):
+                offlinePrompt(drive)
             case .loaded:
                 subfolderList
                 Divider()
@@ -595,13 +663,15 @@ struct ColumnView: View {
     // MARK: Header
 
     private var header: some View {
-        HStack(alignment: .top) {
+        HStack(alignment: .top, spacing: 10) {
+            locationIcon
             VStack(alignment: .leading, spacing: 3) {
                 if let url = column.url {
                     Text(url.lastPathComponent)
-                        .font(.title2).fontWeight(.semibold)
+                        .font(.title3).fontWeight(.semibold)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .help(url.lastPathComponent)
 
                     Button(action: chooseDifferentFolder) {
                         Text(shortenedPath(url.path))
@@ -611,32 +681,57 @@ struct ColumnView: View {
                             .truncationMode(.middle)
                     }
                     .buttonStyle(.plain)
-                    .help("Click to change folder")
+                    .help("\(url.path)\nClick to change folder")
                     .contextMenu {
                         Button("Reveal in Finder") { column.revealInFinder() }
                         Button("Change Folder…") { chooseDifferentFolder() }
                     }
+
+                    // A space holds the line until the volume is known.
+                    Text(column.volumeName ?? " ")
+                        .font(.caption).fontWeight(.medium)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help("Volume: \(column.volumeName ?? "unknown")")
                 } else {
                     Text("Drop a Folder")
-                        .font(.title2).fontWeight(.semibold)
+                        .font(.title3).fontWeight(.semibold)
                         .foregroundStyle(.secondary)
-                    Text(" ")
+                    Text("No folder chosen yet")
                         .font(.caption)
+                        .foregroundStyle(.tertiary)
                 }
             }
-            Spacer()
+            Spacer(minLength: 0)
             Button(action: onRemove) {
                 Image(systemName: "xmark")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Remove column")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .frame(height: 68)
+        .frame(height: 82, alignment: .top)
         .background(Color.primary.opacity(0.06))
+    }
+
+    /// Shows at a glance where the folder lives.
+    private var locationIcon: some View {
+        let (symbol, label): (String, String) = switch column.locationKind {
+        case .internalDrive: ("desktopcomputer", "On this Mac")
+        case .externalDrive: ("externaldrive.fill", "External drive")
+        case .network: ("network", "Network location")
+        case nil: ("folder.fill", "Folder")
+        }
+        return Image(systemName: symbol)
+            .font(.title2)
+            .foregroundStyle(column.url == nil ? Color.secondary.opacity(0.6) : Color.accentColor)
+            .frame(width: 28, height: 22)
+            .help(label)
+            .accessibilityLabel(label)
     }
 
     // MARK: Same-folder warning
@@ -694,6 +789,33 @@ struct ColumnView: View {
         .contentShape(Rectangle())
     }
 
+    // MARK: Drive not connected
+
+    private func offlinePrompt(_ drive: OfflineDrive) -> some View {
+        VStack(spacing: 12) {
+            Spacer()
+            Image(systemName: "externaldrive.badge.xmark")
+                .font(.largeTitle)
+                .foregroundStyle(.orange)
+            Text("\(drive.name) isn't connected")
+                .font(.headline)
+                .multilineTextAlignment(.center)
+            Text(drive.otherDriveWithSameName
+                 ? "A different drive with the same name is connected. Choose the folder again to compare it."
+                 : "Left out of the comparison. It'll be checked when it's back.")
+                .multilineTextAlignment(.center)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Browse…", action: chooseDifferentFolder)
+                .buttonStyle(.bordered)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 20)
+        .contentShape(Rectangle())
+    }
+
     // MARK: Subfolder list
 
     private var subfolderList: some View {
@@ -701,9 +823,10 @@ struct ColumnView: View {
             LazyVStack(spacing: 0) {
                 // Column headers
                 HStack(spacing: 0) {
-                    // indent space for indicator + chevron
-                    Spacer().frame(width: 42)
-                    Text("Subfolder")
+                    // indent space for indicator + chevron; no room for it, or
+                    // for the longer label, beside the numbers when stacked
+                    if !stackedRows { Spacer().frame(width: 42) }
+                    Text(stackedRows ? "Name" : "Subfolder")
                         .font(.caption).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.tail)
                     Spacer(minLength: 4)
@@ -742,6 +865,7 @@ struct ColumnView: View {
                         status: canShowStatus ? statusFor(name: sub.name, in: allColumns) : nil,
                         statusDetail: canShowStatus ? statusDetail(name: sub.name, in: allColumns) : nil,
                         subW: subW, fileW: fileW, sizeW: sizeW,
+                        stackedRows: stackedRows,
                         expandedRelPaths: $expandedRelPaths,
                         childCache: $childCache,
                         showFileTypeCounts: showFileTypeCounts,
@@ -840,6 +964,8 @@ struct ExpandableSubfolderRow: View {
     let subW: CGFloat
     let fileW: CGFloat
     let sizeW: CGFloat
+    /// Name on its own line above the numbers, for narrow columns.
+    let stackedRows: Bool
     @Binding var expandedRelPaths: Set<String>
     @Binding var childCache: [ChildCacheKey: [SubfolderInfo]]
     var showFileTypeCounts: Bool = false
@@ -910,7 +1036,7 @@ struct ExpandableSubfolderRow: View {
             }
             if canShowTypeCounts && typeCountsExpanded, let info {
                 ForEach(info.typeCounts) { tc in
-                    TypeCountRow(typeCount: tc, depth: depth, subW: subW, fileW: fileW, sizeW: sizeW)
+                    TypeCountRow(typeCount: tc, depth: depth, sizeW: sizeW)
                 }
             }
             if isExpanded, let info {
@@ -928,6 +1054,7 @@ struct ExpandableSubfolderRow: View {
                             status: st,
                             statusDetail: st != nil ? nestedDetail(child) : nil,
                             subW: subW, fileW: fileW, sizeW: sizeW,
+                            stackedRows: stackedRows,
                             expandedRelPaths: $expandedRelPaths,
                             childCache: $childCache,
                             showFileTypeCounts: showFileTypeCounts,
@@ -973,104 +1100,117 @@ struct ExpandableSubfolderRow: View {
     }
 
     private var rowContent: some View {
-        HStack(spacing: 0) {
-            // Depth indent
-            if depth > 0 {
-                Spacer().frame(width: indentWidth)
-            }
-
-            // Status indicator — shown at every depth so a flagged folder can be
-            // opened to find exactly which nested folder differs.
-            Group {
-                switch status {
-                case .mismatch:
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .font(.caption2).foregroundStyle(.orange)
-                        .frame(width: 20)
-                        .help(statusDetail ?? "Contents differ between columns")
-                case .missing:
-                    Image(systemName: "minus.circle.fill")
-                        .font(.caption2).foregroundStyle(.red)
-                        .frame(width: 20)
-                        .help(statusDetail ?? "Folder not found in every column")
-                case .match, nil:
-                    Spacer().frame(width: 20)
+        Group {
+            if stackedRows {
+                VStack(spacing: 2) {
+                    HStack(spacing: 0) { nameCells; Spacer(minLength: 0) }
+                    HStack(spacing: 0) { Spacer(minLength: 0); numberCells }
                 }
-            }
-
-            // Expand chevron
-            if canExpand {
-                Button(action: toggleExpand) {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 16)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
             } else {
-                Spacer().frame(width: 16)
-            }
-
-            // Name
-            Text(name)
-                .font(.callout)
-                .italic(info?.isLooseFilesRow == true)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .foregroundStyle(info == nil ? Color.secondary : Color.primary)
-                .padding(.leading, 4)
-
-            if info?.hadReadError == true {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.caption2)
-                    .foregroundStyle(.yellow)
-                    .padding(.leading, 4)
-                    .help("Some items in this folder couldn't be read — its counts are a lower bound.")
-            }
-
-            Spacer(minLength: 6)
-
-            // Subdirs count
-            if let info {
-                Text(info.formattedSubfolderCount)
-                    .font(.callout).monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .frame(width: subW, alignment: .trailing)
-                // Files
-                Group {
-                    if canShowTypeCounts {
-                        Button(action: toggleTypeCounts) {
-                            HStack(spacing: 2) {
-                                Text(info.formattedCount)
-                                Image(systemName: typeCountsExpanded ? "chevron.up" : "chevron.down")
-                                    .font(.caption2)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .help("Click to \(typeCountsExpanded ? "hide" : "show") the breakdown by file type")
-                    } else {
-                        Text(info.formattedCount)
-                    }
-                }
-                .font(.callout).monospacedDigit()
-                .foregroundStyle(status == .mismatch ? Color.orange : Color.primary)
-                .frame(width: fileW, alignment: .trailing)
-                // Size
-                Text(info.formattedSize)
-                    .font(.callout).monospacedDigit()
-                    .foregroundStyle(status == .mismatch ? Color.orange : Color.primary)
-                    .frame(width: sizeW, alignment: .trailing)
-            } else {
-                Text("—")
-                    .font(.callout).foregroundStyle(.red.opacity(0.7))
-                    .frame(width: subW + fileW + sizeW, alignment: .trailing)
+                HStack(spacing: 0) { nameCells; Spacer(minLength: 6); numberCells }
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 7)
+        .padding(.vertical, stackedRows ? 5 : 7)
         .background(rowBackground)
         .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private var nameCells: some View {
+        // Depth indent
+        if depth > 0 {
+            Spacer().frame(width: indentWidth)
+        }
+
+        // Status indicator — shown at every depth so a flagged folder can be
+        // opened to find exactly which nested folder differs.
+        Group {
+            switch status {
+            case .mismatch:
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.caption2).foregroundStyle(.orange)
+                    .frame(width: 20)
+                    .help(statusDetail ?? "Contents differ between columns")
+            case .missing:
+                Image(systemName: "minus.circle.fill")
+                    .font(.caption2).foregroundStyle(.red)
+                    .frame(width: 20)
+                    .help(statusDetail ?? "Folder not found in every column")
+            case .match, nil:
+                Spacer().frame(width: 20)
+            }
+        }
+
+        // Expand chevron
+        if canExpand {
+            Button(action: toggleExpand) {
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        } else {
+            Spacer().frame(width: 16)
+        }
+
+        // Name
+        Text(name)
+            .font(.callout)
+            .italic(info?.isLooseFilesRow == true)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .foregroundStyle(info == nil ? Color.secondary : Color.primary)
+            .padding(.leading, 4)
+
+        if info?.hadReadError == true {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption2)
+                .foregroundStyle(.yellow)
+                .padding(.leading, 4)
+                .help("Some items in this folder couldn't be read — its counts are a lower bound.")
+        }
+    }
+
+    @ViewBuilder
+    private var numberCells: some View {
+        // Subdirs count
+        if let info {
+            Text(info.formattedSubfolderCount)
+                .font(.callout).monospacedDigit()
+                .foregroundStyle(.secondary)
+                .frame(width: subW, alignment: .trailing)
+            // Files
+            Group {
+                if canShowTypeCounts {
+                    Button(action: toggleTypeCounts) {
+                        HStack(spacing: 2) {
+                            Text(info.formattedCount)
+                            Image(systemName: typeCountsExpanded ? "chevron.up" : "chevron.down")
+                                .font(.caption2)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help("Click to \(typeCountsExpanded ? "hide" : "show") the breakdown by file type")
+                } else {
+                    Text(info.formattedCount)
+                }
+            }
+            .font(.callout).monospacedDigit()
+            .foregroundStyle(status == .mismatch ? Color.orange : Color.primary)
+            .frame(width: fileW, alignment: .trailing)
+            // Size
+            Text(info.formattedSize)
+                .font(.callout).monospacedDigit()
+                .foregroundStyle(status == .mismatch ? Color.orange : Color.primary)
+                .frame(width: sizeW, alignment: .trailing)
+        } else {
+            Text("—")
+                .font(.callout).foregroundStyle(.red.opacity(0.7))
+                .frame(width: subW + fileW + sizeW, alignment: .trailing)
+        }
     }
 
     private func toggleExpand() {
@@ -1097,8 +1237,6 @@ struct ExpandableSubfolderRow: View {
 private struct TypeCountRow: View {
     let typeCount: FileTypeCount
     let depth: Int
-    let subW: CGFloat
-    let fileW: CGFloat
     let sizeW: CGFloat
 
     private var indentWidth: CGFloat { CGFloat(depth) * 18 }
@@ -1119,11 +1257,12 @@ private struct TypeCountRow: View {
 
             Spacer(minLength: 6)
 
-            Spacer().frame(width: subW)
+            // Sized to its digits, not `fileW`: it still ends on the Files edge,
+            // and the extension gets the empty space to its left.
             Text(typeCount.formattedCount)
                 .font(.caption).monospacedDigit()
                 .foregroundStyle(.secondary)
-                .frame(width: fileW, alignment: .trailing)
+                .fixedSize()
             Text(typeCount.formattedSize)
                 .font(.caption).monospacedDigit()
                 .foregroundStyle(.secondary)
@@ -1205,6 +1344,8 @@ struct AboutView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         BulletRow("Drop a folder onto any column, or click Browse to pick one.")
                         BulletRow("Add more columns with the + button on the right.")
+                        BulletRow("Your folders are remembered. If a drive or network share is disconnected, its column sits out of the comparison (the banner turns orange and says what wasn't checked) and is scanned again when it returns. Remove a column to forget it, or use Clear All to start fresh.")
+                        BulletRow("The icon beside a folder's name shows where it lives (this Mac, an external drive, or the network), with the volume name under its path.")
                         BulletRow("Click the chevron next to a subfolder to expand it — every column expands together, and nested folders carry the same match flags, so you can drill straight down to the folder that differs.")
                         BulletRow("Drag the divider between columns to resize them.")
                         BulletRow("Mismatched subfolders are flagged in orange; folders missing from a column appear in red. Hover the icon for exact file and byte counts — displayed sizes are rounded, so folders can look identical while differing by a few bytes.")
@@ -1217,7 +1358,7 @@ struct AboutView: View {
                         BulletRow("Click a folder's path to change it, or right-click to reveal it in Finder.")
                         BulletRow("Export a plain-text report (⌘E) when you're done. It lists every difference down to the exact folder or file that differs.")
                         BulletRow("Turn on File Type Counts to see a breakdown by extension for loose files.")
-                        BulletRow("Shortcuts: ⌘O add a folder, ⌘R refresh, ⌘E export, ⇧⌘D only differences, ⇧⌘. hidden files.")
+                        BulletRow("Shortcuts: ⌘O add a folder, ⇧⌘K clear all, ⌘R refresh, ⌘E export, ⇧⌘D only differences, ⇧⌘. hidden files.")
                     }
                 }
                 .padding(24)
